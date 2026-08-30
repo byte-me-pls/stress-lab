@@ -39,9 +39,34 @@ https://github.com/byte-me-pls/stress-lab.git
 
 **Or** drop the folder into `Assets/StressLab/`.
 
-Requires FishNet and a `NetworkManager` in your scene. The probe installs itself onto it; there is
-nothing to add by hand. Editor and development builds only. The runtime component disables itself in
-a release player.
+Requires FishNet and a `NetworkManager` in your scene. The measurement probe installs itself onto
+that NetworkManager the first time a run starts, so there is no component to add by hand. Editor and
+development builds only; the runtime component disables itself in a release player.
+
+## How a run works
+
+Worth reading once, because most setup problems are easier to spot if you know the order things
+happen in.
+
+1. **You build the client.** One headless development build of your game, written to
+   `Builds/StressLab/`. Do this once in edit mode, and again whenever you change code the bots run.
+2. **You enter play mode.** The lab does not do this for you, so you keep control of how your game
+   boots.
+3. **You press Start test.** The lab starts a local host through `IStressSession`, loads the scene
+   you named, installs your bot on the Editor's own player, and starts the physics load generator if
+   you registered one.
+4. **Client processes launch.** One per configured client, each with `-batchmode -nographics` and a
+   set of `-stresslab-*` arguments carrying the profile. Each one connects back to the host over
+   localhost.
+5. **The lab waits for everyone.** Nothing is measured until every client has connected. If they do
+   not all arrive within 45 seconds the run stops and says how many did.
+6. **One shared start.** The host writes a `measurement.start` file, every process arms, and one
+   frame later the counters are cleared and measurement begins. That extra frame exists so the
+   allocations your bot makes while finding its components are not billed to your game.
+7. **The window runs.** Each process accumulates its own peaks locally. Nothing is written to disk
+   during measurement, because writing JSON mid-run used to be the largest GC spike in the report.
+8. **Reports.** Each client writes its JSON once and exits. The host collects them, computes a
+   verdict, and writes `session-report.json`.
 
 ## Quick start
 
@@ -63,14 +88,53 @@ public static class MyGameStressLab
 }
 ```
 
-Then:
+`BeforeSceneLoad` matters: the same code path runs in the Editor and inside every headless client, and
+a client needs this registered before it tries to connect.
 
-1. **Build client** once, in edit mode.
-2. Enter play mode yourself.
-3. **Start test.**
+## Connecting your game
 
-The lab hosts locally, launches the client processes, waits until they have all connected, and starts
-everyone counting on one shared edge. Results land in `Logs/StressLab/<timestamp>/`.
+The default session driver bypasses your menus entirely and drives FishNet directly:
+
+```csharp
+ServerManager.StartConnection();                              // host
+ClientManager.StartConnection();                              // the host's own client
+SceneManager.LoadGlobalScenes(new SceneLoadData(sceneName));  // straight to gameplay
+ClientManager.StartConnection("127.0.0.1");                   // in each client process
+```
+
+If your game boots into gameplay with FishNet's own `PlayerSpawner`, that is all you need. Three
+situations need a few lines from you instead:
+
+**Your transport cannot dial localhost.** A Steam-only setup has no `127.0.0.1` to connect to. If
+Multipass carries a Tugboat alongside Steam you are fine; otherwise point the lab at whatever your
+game calls a local session.
+
+**Your player spawns after a lobby handshake.** Character select, team assignment, a ready button:
+the bot looks for a player it owns, does not find one, and retries every frame until it times out.
+This is the most common reason a run sits there doing nothing.
+
+**You use a custom authenticator.** The bot clients have to pass it like anyone else.
+
+All three are the same fix. `IStressSession` is two methods:
+
+```csharp
+public sealed class MyStressSession : IStressSession
+{
+    public bool InSession => MyLobby.Current != null && MyLobby.Current.Connected;
+    public bool IsHost    => MyLobby.Current != null && MyLobby.Current.IsHost;
+
+    // Skip the menus and open whatever your game calls a local session.
+    public bool StartHost(string sceneName) => MyLobby.HostLocal(sceneName);
+
+    // Join the host this process was pointed at.
+    public bool JoinClient(string address) => MyLobby.JoinLocal(address);
+}
+
+StressLabSetup.Session = new MyStressSession();
+```
+
+Four lines of body, in practice. The point is that the lab never has to understand your lobby, only
+ask it for a session.
 
 ## The bot
 
@@ -82,20 +146,31 @@ public sealed class MyStressBot : IStressBot
 {
     public float ElapsedSeconds { get; private set; }
 
-    // Return false until your player has spawned; the lab retries every frame.
+    // Called every frame until it returns true. Find the player this process owns, and take
+    // over its input. Returning false is normal for the first few seconds.
     public bool TryAttach(int agentIndex, in StressProfile profile) { ... }
 
     // Every process reaches this on the same edge, right after counters are cleared.
+    // Start your clock here, not in TryAttach.
     public void BeginMeasurement() { ... }
 
-    // Hand input back.
+    // Give input back to the player.
     public void Detach() { ... }
 }
 ```
 
-Drive your **real input path**, not the character controller directly. The whole point of a separate
-process is that everything upstream of the network is included too. `agentIndex` is there so you can
-stagger behaviour and avoid every bot doing the same thing on the same frame.
+Three things worth getting right:
+
+**Drive your real input path.** Feed the same struct your input system feeds, do not call the
+character controller directly. The whole point of a separate process is that everything upstream of
+the network is included in the measurement too.
+
+**Use `agentIndex` to stagger.** It is the client number, starting at 1. Offset your timers by it,
+otherwise every bot jumps on the same frame and you measure a synchronised spike rather than
+realistic traffic.
+
+**Report `ElapsedSeconds` honestly.** The host uses it to decide whether a client actually ran the
+full window. A client that connected but sat idle should not count as a completed run.
 
 ## Setup surface
 
@@ -109,14 +184,23 @@ Everything a game can plug in, on `StressLabSetup`:
 | `SceneName` | empty | Scene the host loads for a run; leave empty to stay put |
 | `ExtraClientArguments` | empty | Extra command line flags for every client process |
 
-`IStressSession` is two methods, `StartHost(sceneName)` and `JoinClient(address)`, plus `InSession`
-and `IsHost`. The default drives FishNet directly; implement your own if something else owns
-connecting.
+`ExtraClientArguments` is how you tell a client process it is not a real player. Passing your own
+`-no-steam` style flag is the usual reason to reach for it.
 
 ## Metrics
 
-Frame p95, GC per frame, RTT and jitter, tick interval and bursts, and bandwidth are measured for
-you. Anything specific to your game gets a named channel:
+Measured for you in every process, with no setup:
+
+| | What it tells you |
+| --- | --- |
+| Frame p95 | The slow tail, not the average. One frame in twenty is at least this bad |
+| GC per frame | Allocation in the worst frame of the run. The number that turns into hitches |
+| RTT, jitter, p95 | Round trip as FishNet sees it, plus how stable it is |
+| Tick interval, jitter, bursts | Whether the simulation clock is actually keeping time |
+| Bandwidth in and out | Per second, client and server side separately |
+| Physics time | `Physics.Simulate` cost |
+
+Anything specific to your game gets a named channel:
 
 ```csharp
 // Sampled every frame a spectator renders a ragdoll.
@@ -137,7 +221,8 @@ StressMetrics.Report("ragdoll.visible-step", step);
 behaviour is what you get by leaving it out. Turn it off for anything that measures an exceptional
 event, or every healthy run will fail for lack of a problem to report.
 
-Reporting from a hot path? Keep the handle and skip the lookup:
+Each channel keeps a peak value and a peak rate per run. Reporting from a hot path? Keep the handle
+and skip the dictionary lookup:
 
 ```csharp
 static readonly StressMetricHandle Step = StressMetrics.Track("ragdoll.visible-step", 0.35f);
@@ -154,6 +239,11 @@ FAIL                 a gated metric went past its limit
 PERFORMANCE_LIMIT    behaviour held, frame or GC budget did not
 PASS                 everything measured, everything inside its limit
 ```
+
+They are checked in that order, and the first one that applies wins. Completeness comes first
+because nothing else means anything if half the clients never arrived. Measurement validity comes
+next, before any pass or fail, for the reason below. Behaviour is judged before performance, because
+a game that is wrong quickly is still wrong.
 
 `MEASUREMENT_INVALID` is the one worth explaining. An earlier version of this tool reported a clean
 pass while the metric behind it had stopped reporting entirely. A dead probe and a healthy system
@@ -173,9 +263,22 @@ between a probe that died and an event that correctly never happened.
 - **A per-frame metric is frame-rate dependent.** A slow frame means more motion between two
   rendered poses, which can look like a replication error and is not one. Gate such metrics on the
   headless clients, where the frame rate is high and even.
+- **Peaks, not averages.** Every figure in a report is the worst value seen in the run. An average
+  would hide exactly the spike you are looking for.
 
-Each run directory holds one JSON and one log per client plus `session-report.json` for the run. The
-**Reports** tab reads them back without leaving the Editor.
+## What a run leaves behind
+
+```
+Logs/StressLab/20260830-015050/
+  measurement.start      the shared start signal
+  client-01.json         one report per client process
+  client-01.log          full Unity log for that process
+  ...
+  session-report.json    the run: profile, verdict, host peaks, every client
+```
+
+The **Reports** tab reads these back inside the Editor, newest first, with a per client breakdown
+and each metric marked against its limit. The raw JSON is there for CI or diffing two runs.
 
 ## Profiles
 
@@ -187,19 +290,26 @@ Three presets, all editable in the window:
 | Saturation | 8 | 120 s | 72 | 140 ms | 3% |
 | Breaking point | 12 | 180 s | 140 | 220 ms | 8% |
 
-Frame and GC budgets are part of the profile, not baked into the tool.
+Frame and GC budgets are part of the profile, not baked into the tool. Breaking point is meant to
+fail; the useful part is where and how.
 
 ## Troubleshooting
 
-**Clients connect but nothing happens.** No bot is registered. The window warns about this above the
-profile buttons.
+**Clients connect but nothing happens.** No bot is registered, or your player has not spawned for
+the bot to take over. The window warns about the first case above the profile buttons.
+
+**Only some clients connect.** Check the transport connection ceiling. The lab raises it before
+hosting, but a transport that reads the limit while opening its listener may need its own setting.
 
 **A warning is flooding client logs and you cannot see where from.** Stack traces are suppressed in
 client processes so routine chatter does not show up as GC in the report. Add `-stresslab-trace` to
 `ExtraClientArguments` to put them back for one run.
 
-**Over-capacity profiles refuse connections.** The transport's development connection ceiling is
-raised before hosting, but a transport that snapshots the limit elsewhere may need its own setting.
+**Every run says MEASUREMENT_INVALID.** A gated metric is not firing. Either the probe is genuinely
+broken, which is the point, or it only fires on an exceptional event and should be registered with
+`expectSamples: false`.
+
+**The build button is disabled.** It only works in edit mode. Start test only works in play mode.
 
 ## Limits
 
